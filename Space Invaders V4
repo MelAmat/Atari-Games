@@ -1,0 +1,208 @@
+import gymnasium as gym
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import random
+import cv2
+from collections import deque
+
+# Converting raw observations to grayscale and resize - normalize imput
+def preprocess(obs):
+    img = cv2.cvtColor(obs, cv2.COLOR_RGB2GRAY)
+    img = cv2.resize(img, (84, 84), interpolation=cv2.INTER_AREA)
+    img = np.asarray(img, dtype=np.float32) / 255.0
+    return img
+
+class FrameStack: #Combining last 4 frames to capture motion so agent can see short-term dynamics
+    def __init__(self, k):
+        self.k = k
+        self.frames = deque(maxlen=k)
+
+    def reset(self, obs):
+        self.frames.clear()
+        f = preprocess(obs)
+        for _ in range(self.k):
+            self.frames.append(f)
+        return np.stack(self.frames, axis=0)
+
+    def step(self, obs):
+        f = preprocess(obs)
+        self.frames.append(f)
+        return np.stack(self.frames, axis=0)
+
+# Getting q-values for each discrete action - 6 actions
+class DQN(nn.Module):
+    def __init__(self, in_channels=4, n_actions=6):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=8, stride=4), nn.ReLU(),
+            nn.Conv2d(32, 64, kernel_size=4, stride=2), nn.ReLU(),
+            nn.Conv2d(64, 64, kernel_size=3, stride=1), nn.ReLU(),
+            nn.Flatten(),
+            nn.Linear(3136, 512), nn.ReLU(),
+            nn.Linear(512, n_actions)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+# Prioritized Replay Buffer - based on TD error of transition
+#Constant Alpha - controls how strongly priority affects the distribution in sampling
+class PrioritizedReplayBuffer:
+    def __init__(self, capacity, alpha=0.6):
+        self.capacity = capacity
+        self.alpha = alpha
+        self.buffer = []
+        self.pos = 0
+        self.priorities = np.zeros((capacity,), dtype=np.float32)
+
+    def add(self, state, action, reward, next_state, done):
+        max_prio = self.priorities.max() if self.buffer else 1.0
+        if len(self.buffer) < self.capacity:
+            self.buffer.append((state, action, reward, next_state, done))
+        else:
+            self.buffer[self.pos] = (state, action, reward, next_state, done)
+        self.priorities[self.pos] = max_prio
+        self.pos = (self.pos + 1) % self.capacity
+
+    def sample(self, batch_size, beta=0.4):
+        if len(self.buffer) == self.capacity:
+            prios = self.priorities
+        else:
+            prios = self.priorities[:self.pos]
+
+        probs = prios ** self.alpha #creating probability distribution
+        probs /= probs.sum()
+
+        indices = np.random.choice(len(self.buffer), batch_size, p=probs)
+        samples = [self.buffer[idx] for idx in indices]
+
+        total = len(self.buffer)
+        weights = (total * probs[indices]) ** (-beta) #weights control bias - negative exponent inverts the number
+        weights /= weights.max()
+
+        states, actions, rewards, next_states, dones = zip(*samples)
+        return (np.stack(states), np.array(actions), np.array(rewards, dtype=np.float32),
+                np.stack(next_states), np.array(dones, dtype=np.float32),
+                indices, weights.astype(np.float32))
+
+    def update_priorities(self, indices, td_errors, epsilon=1e-5):
+        for idx, err in zip(indices, td_errors):
+            self.priorities[idx] = abs(err) + epsilon
+
+    def __len__(self):
+        return len(self.buffer)
+
+# TRAINING
+def train_space_invaders(
+    episodes = 100,
+    gamma=0.99, #discount factor high to increase long-term reward focus
+    lr=1e-4,
+    batch_size=32,
+    buffer_size=50000,
+    start_learning=2000,
+    target_update_freq=4000,
+    frame_stack_k=4,
+    max_steps_per_episode=1000,
+    alpha=0.6,
+    beta_start=0.4,
+    beta_frames=100000
+):
+    env = gym.make("SpaceInvaders-v4", obs_type="rgb")
+    n_actions = env.action_space.n
+    fs = FrameStack(frame_stack_k)
+
+
+    #DQN and Target Networks
+    online = DQN(in_channels=frame_stack_k, n_actions=n_actions)
+    target = DQN(in_channels=frame_stack_k, n_actions=n_actions)
+
+    target.load_state_dict(online.state_dict())
+    optimizer = optim.Adam(online.parameters(), lr=lr)
+
+    rb = PrioritizedReplayBuffer(buffer_size, alpha=alpha)
+
+    global_step = 0
+    rewards_per_episode = []
+
+    for ep in range(episodes):  # fixed number of episodes
+      obs, _ = env.reset()
+      state = fs.reset(obs)
+      ep_reward = 0
+
+      for t in range(max_steps_per_episode):
+        # Epsilon schedule
+        epsilon = max(0.05, 1.0 - global_step / 100000)
+
+        if random.random() < epsilon:
+            # Explore random action but decay over episode
+            action = env.action_space.sample()
+        else:
+            # Exploit greedy action from Q-network after learning
+            with torch.no_grad():
+                s_t = torch.tensor(state, dtype=torch.float32).unsqueeze(0)
+                q = online(s_t)
+                action = int(torch.argmax(q, dim=1).item())
+
+
+        next_obs, reward, terminated, truncated, _ = env.step(action)
+        done = terminated or truncated
+        next_state = fs.step(next_obs)
+
+        rb.add(state, action, reward, next_state, float(done))
+        state = next_state
+        ep_reward += reward
+        global_step += 1
+
+        # Training updates
+        if len(rb) >= start_learning and global_step % 4 == 0:
+
+            #beta corrects over time - long term training is more affected by weights
+            #bias will occur from PER at first
+            beta = min(1.0, beta_start + (1.0 - beta_start) * (global_step / beta_frames))
+
+            #Get the iteration
+            s, a, r, ns, d, indices, weights = rb.sample(batch_size, beta=beta)
+            s = torch.tensor(s, dtype=torch.float32)
+            ns = torch.tensor(ns, dtype=torch.float32)
+            a = torch.tensor(a, dtype=torch.int64)
+            r = torch.tensor(r, dtype=torch.float32)
+            d = torch.tensor(d, dtype=torch.float32)
+            weights = torch.tensor(weights, dtype=torch.float32)
+
+            #Q-Value for current state-action taken
+            q_vals = online(s).gather(1, a.view(-1,1)).squeeze(1)
+            with torch.no_grad():
+                next_actions = torch.argmax(online(ns), dim=1)
+                #Q-Value for next state-action taken
+                next_q = target(ns).gather(1, next_actions.view(-1,1)).squeeze(1)
+
+                #Bellman Backup
+                y = r + gamma * (1.0 - d) * next_q
+
+            #TD Error for Replay Buffer and Loss
+            td_errors = (q_vals - y).detach().cpu().numpy()
+            loss = (weights * (q_vals - y).pow(2)).mean()
+
+
+            #Update Network
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(online.parameters(), max_norm=10.0)
+            optimizer.step()
+
+            rb.update_priorities(indices, td_errors)
+
+        if global_step % target_update_freq == 0:
+            target.load_state_dict(online.state_dict())
+
+        if done:
+            break
+
+      rewards_per_episode.append(ep_reward)
+      print(f"Episode {ep}: reward={ep_reward:.1f}")
+
+
+    env.close()
+    return online, target, rewards_per_episode
